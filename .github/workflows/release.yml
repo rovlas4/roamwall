@@ -1,0 +1,53 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: roamwall.exe
+            asset: roamwall-windows-x86_64.exe
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin: roamwall
+            asset: roamwall-linux-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - name: Stage release binary
+        shell: bash
+        run: cp "target/release/${{ matrix.bin }}" "${{ matrix.asset }}"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.asset }}
+          generate_release_notes: true
+      - name: Update binary size badge
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          SIZE_BYTES=$(wc -c < "${{ matrix.asset }}" | tr -d '[:space:]')
+          SIZE_MB=$(awk "BEGIN { printf \"%.2f\", ${SIZE_BYTES} / 1048576 }")
+          mkdir -p /tmp/badges
+          printf '{"schemaVersion":1,"label":"Binary","message":"%s MB","color":"0F766E"}\n' "$SIZE_MB" > /tmp/badges/binary-size.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan badges
+          git rm -rf . >/dev/null 2>&1 || true
+          cp /tmp/badges/binary-size.json binary-size.json
+          git add binary-size.json
+          git commit -m "Update binary size badge (${SIZE_MB} MB)"
+          git push --force origin badges

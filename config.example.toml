@@ -1,0 +1,17 @@
+# Copy to config.toml (ignored by git) and fill in your local values.
+
+gateway_macs = ["AA-BB-CC-DD-EE-FF"]
+work_wallpaper = "C:\\path\\to\\work-wallpaper.png"
+personal_dir = "C:\\path\\to\\personal-originals"
+cache_dir = "C:\\path\\to\\processed-16x9"
+# upscaler_bin = "C:\\path\\to\\realesrgan-ncnn-vulkan.exe"
+
+rotate_minutes = 15
+cooldown_minutes = 5
+min_width = 1920
+min_height = 1080
+blur_radius = 18
+bg_brightness = 0.85
+hide_taskbar_on_personal = true
+revert_on_lock_or_sleep = true
+hotkeys_enabled = true
