@@ -24,14 +24,14 @@ jobs:
             asset: roamwall-linux-x86_64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release
       - name: Stage release binary
         shell: bash
         run: cp "target/release/${{ matrix.bin }}" "${{ matrix.asset }}"
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: ${{ matrix.asset }}
           generate_release_notes: true
