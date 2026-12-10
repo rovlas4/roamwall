@@ -17,8 +17,9 @@
 </p>
 
 <p align="center">
-  <a href="Cargo.toml"><img src="https://img.shields.io/badge/Built_with-Rust-2563EB" alt="Built with Rust"></a>
-  <img src="https://img.shields.io/badge/Windows_%C2%B7_Linux-1E293B" alt="Windows and Linux">
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/Built_with-Rust-2563EB?logo=rust&logoColor=white" alt="Built with Rust"></a>
+  <img src="https://img.shields.io/badge/Windows-1E293B?logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNiAxNiIgZmlsbD0id2hpdGUiPjxyZWN0IHg9IjEiIHk9IjEiIHdpZHRoPSI2LjIiIGhlaWdodD0iNi4yIi8%2BPHJlY3QgeD0iOC44IiB5PSIxIiB3aWR0aD0iNi4yIiBoZWlnaHQ9IjYuMiIvPjxyZWN0IHg9IjEiIHk9IjguOCIgd2lkdGg9IjYuMiIgaGVpZ2h0PSI2LjIiLz48cmVjdCB4PSI4LjgiIHk9IjguOCIgd2lkdGg9IjYuMiIgaGVpZ2h0PSI2LjIiLz48L3N2Zz4%3D" alt="Windows">
+  <img src="https://img.shields.io/badge/Linux-1E293B?logo=linux&logoColor=white" alt="Linux">
   <a href="https://github.com/rovlas4/roamwall/releases/latest"><img src="https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/rovlas4/roamwall/badges/binary-size.json" alt="Release binary size"></a>
   <a href="https://github.com/rovlas4/roamwall/actions/workflows/ci.yml"><img src="https://github.com/rovlas4/roamwall/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2563EB" alt="MIT license"></a>
