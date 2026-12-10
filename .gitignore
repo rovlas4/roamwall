@@ -4,6 +4,4 @@ config.toml
 *.log
 *.lock
 *.stamp
-prototype-*.html
-nsfw-16x9/
 cache/
