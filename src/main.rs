@@ -5,6 +5,7 @@ mod imaging;
 mod platform;
 mod shuffle;
 
+use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -16,8 +17,8 @@ use engine::Engine;
 #[command(name = "roamwall", version, about)]
 struct Cli {
     /// Path to configuration file
-    #[arg(short, long, global = true, default_value = "config.toml")]
-    config: PathBuf,
+    #[arg(short, long, global = true)]
+    config: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -44,14 +45,23 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    let cfg = if cli.config.exists() {
-        match Config::load(&cli.config) {
+    let (config_path, explicit) = match cli.config {
+        Some(path) => (path, true),
+        None => (resolve_default_config_path(), false),
+    };
+
+    let config_loaded = config_path.is_file();
+    let cfg = if config_loaded {
+        match Config::load(&config_path) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("config error: {e}");
                 return ExitCode::FAILURE;
             }
         }
+    } else if explicit {
+        eprintln!("config error: {} not found", config_path.display());
+        return ExitCode::FAILURE;
     } else {
         Config::default()
     };
@@ -64,7 +74,10 @@ fn main() -> ExitCode {
             let current = engine
                 .current_wallpaper()
                 .unwrap_or_else(|e| format!("({e})"));
-            println!("config_loaded:     {}", cli.config.exists());
+            println!("config_loaded:     {config_loaded}");
+            if config_loaded {
+                println!("config_path:       {}", config_path.display());
+            }
             println!("work_lock:         {}", engine.is_locked());
             println!("home_network:      {is_home}");
             println!("gateway_macs:      {:?}", engine.cfg.gateway_macs);
@@ -112,5 +125,68 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+    }
+}
+
+fn default_config_candidates() -> Vec<PathBuf> {
+    let mut candidates = vec![PathBuf::from("config.toml")];
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("config.toml"));
+    }
+    #[cfg(windows)]
+    if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
+        candidates.push(
+            PathBuf::from(local_app_data)
+                .join("roamwall")
+                .join("config.toml"),
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = env::var("XDG_CONFIG_HOME")
+            && !xdg.trim().is_empty()
+        {
+            candidates.push(PathBuf::from(xdg).join("roamwall").join("config.toml"));
+        } else if let Ok(home) = env::var("HOME") {
+            candidates.push(
+                PathBuf::from(home)
+                    .join(".config")
+                    .join("roamwall")
+                    .join("config.toml"),
+            );
+        }
+    }
+    candidates
+}
+
+fn resolve_default_config_path() -> PathBuf {
+    let candidates = default_config_candidates();
+    pick_first_existing(&candidates).unwrap_or_else(|| PathBuf::from("config.toml"))
+}
+
+fn pick_first_existing(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates.iter().find(|p| p.is_file()).cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+
+    #[test]
+    fn picks_first_existing_config_candidate() {
+        let dir = env::temp_dir().join(format!("roamwall-cfg-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.toml");
+        let existing = dir.join("config.toml");
+        fs::write(&existing, "rotate_minutes = 10\n").unwrap();
+
+        let picked = pick_first_existing(&[missing, existing.clone()]);
+        assert_eq!(picked.as_deref(), Some(Path::new(&existing)));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
