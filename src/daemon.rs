@@ -80,9 +80,7 @@ mod win_daemon {
     use std::ptr;
     use std::thread;
 
-    use muda::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-    use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
-    use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::NetworkManagement::IpHelper::{
         CancelMibChangeNotify2, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, NotifyIpInterfaceChange,
     };
@@ -91,15 +89,24 @@ mod win_daemon {
     use windows::Win32::System::RemoteDesktop::{
         NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
     };
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_F9, VK_F10,
     };
+    use windows::Win32::UI::Shell::{
+        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
-        MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW, PostQuitMessage, RegisterClassW,
-        SetTimer, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ENDSESSION, WM_HOTKEY,
-        WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_TIMER, WM_USER, WM_WTSSESSION_CHANGE, WNDCLASSW,
-        WTS_SESSION_LOCK,
+        AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+        DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON, KillTimer,
+        MF_SEPARATOR, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW,
+        PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_NULL,
+        WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WM_USER,
+        WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
     };
     use windows::core::{PCWSTR, w};
 
@@ -108,20 +115,22 @@ mod win_daemon {
     use crate::imaging;
 
     const WM_NET_CHANGE: u32 = WM_USER + 1;
+    const WM_TRAY_ICON: u32 = WM_USER + 2;
+    const TRAY_ICON_ID: u32 = 1;
     const HOTKEY_TOGGLE: i32 = 1;
     const HOTKEY_REROLL: i32 = 2;
     const TIMER_ROTATE: usize = 1;
-    const TIMER_TRAY_POLL: usize = 2;
-    const TIMER_NET_DEBOUNCE: usize = 3;
+    const TIMER_NET_DEBOUNCE: usize = 2;
+    const CMD_TOGGLE: usize = 1001;
+    const CMD_REROLL: usize = 1002;
+    const CMD_SYNC: usize = 1003;
+    const CMD_QUIT: usize = 1004;
 
     struct DaemonState {
         engine: Engine,
         rotate_ms: u32,
-        id_toggle: MenuId,
-        id_reroll: MenuId,
-        id_sync: MenuId,
-        id_quit: MenuId,
-        _tray: Option<TrayIcon>,
+        tray_icon: Option<HICON>,
+        taskbar_created_msg: u32,
     }
 
     thread_local! {
@@ -141,28 +150,107 @@ mod win_daemon {
         }
     }
 
-    fn build_tray_icon() -> Option<Icon> {
-        let size = 16usize;
-        let mut rgba = vec![0u8; size * size * 4];
-        for y in 0..size {
-            for x in 0..size {
-                let idx = (y * size + x) * 4;
-                let border = x == 0 || y == 0 || x == size - 1 || y == size - 1;
-                let inner_accent = (4..12).contains(&x) && (4..12).contains(&y);
+    fn create_tray_hicon() -> Option<HICON> {
+        const W: usize = 16;
+        const H: usize = 16;
+        let mut xor_bits = [0u8; W * H * 4];
+        for y in 0..H {
+            for x in 0..W {
+                let idx = (y * W + x) * 4;
+                let border = x == 0 || y == 0 || x == W - 1 || y == H - 1;
+                let right_half = x >= W / 2;
                 let (r, g, b) = if border {
-                    (30, 41, 59)
-                } else if inner_accent {
-                    (59, 130, 246)
+                    (51u8, 65u8, 85u8)
+                } else if right_half {
+                    (173u8, 23u8, 23u8)
                 } else {
-                    (15, 23, 42)
+                    (30u8, 41u8, 59u8)
                 };
-                rgba[idx] = r;
-                rgba[idx + 1] = g;
-                rgba[idx + 2] = b;
-                rgba[idx + 3] = 255;
+                xor_bits[idx] = b;
+                xor_bits[idx + 1] = g;
+                xor_bits[idx + 2] = r;
+                xor_bits[idx + 3] = 255;
             }
         }
-        Icon::from_rgba(rgba, size as u32, size as u32).ok()
+        let and_mask = [0u8; (W / 8) * H];
+        unsafe {
+            CreateIcon(
+                None,
+                W as i32,
+                H as i32,
+                1,
+                32,
+                and_mask.as_ptr(),
+                xor_bits.as_ptr(),
+            )
+            .ok()
+        }
+    }
+
+    fn build_notify_data(hwnd: HWND, hicon: Option<HICON>) -> NOTIFYICONDATAW {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_MESSAGE | NIF_TIP,
+            uCallbackMessage: WM_TRAY_ICON,
+            ..Default::default()
+        };
+        if let Some(icon) = hicon {
+            nid.uFlags |= NIF_ICON;
+            nid.hIcon = icon;
+        }
+        for (slot, ch) in nid.szTip.iter_mut().zip("roamwall".encode_utf16()) {
+            *slot = ch;
+        }
+        nid
+    }
+
+    unsafe fn add_tray_icon(hwnd: HWND, hicon: Option<HICON>) {
+        let nid = build_notify_data(hwnd, hicon);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        }
+    }
+
+    unsafe fn remove_tray_icon(hwnd: HWND) {
+        let nid = build_notify_data(hwnd, None);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+    }
+
+    unsafe fn show_context_menu(hwnd: HWND, locked: bool) {
+        let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
+            return;
+        };
+        let toggle_label = if locked {
+            w!("Unlock work mode")
+        } else {
+            w!("Lock work mode")
+        };
+        unsafe {
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE, toggle_label);
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_REROLL, w!("Next wallpaper"));
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_SYNC, w!("Sync collection"));
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_QUIT, w!("Quit"));
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = TrackPopupMenu(
+                hmenu,
+                TPM_BOTTOMALIGN | TPM_LEFTALIGN | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                None,
+            );
+            let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(hmenu);
+        }
     }
 
     fn reset_rotate_timer(hwnd: HWND, rotate_ms: u32) {
@@ -208,8 +296,12 @@ mod win_daemon {
                     }
                     STATE.with(|cell| {
                         if let Some(st) = cell.borrow_mut().as_mut() {
+                            let before = st.engine.current_wallpaper().ok();
                             let _ = st.engine.apply_for_network();
-                            reset_rotate_timer(hwnd, st.rotate_ms);
+                            let after = st.engine.current_wallpaper().ok();
+                            if before != after {
+                                reset_rotate_timer(hwnd, st.rotate_ms);
+                            }
                         }
                     });
                 } else if timer_id == TIMER_ROTATE {
@@ -218,32 +310,53 @@ mod win_daemon {
                             let _ = st.engine.reroll_personal(true);
                         }
                     });
-                } else if timer_id == TIMER_TRAY_POLL {
-                    while let Ok(ev) = MenuEvent::receiver().try_recv() {
-                        let mut should_quit = false;
-                        STATE.with(|cell| {
-                            if let Some(st) = cell.borrow_mut().as_mut() {
-                                if ev.id == st.id_toggle {
-                                    let _ = st.engine.toggle_lock();
-                                } else if ev.id == st.id_reroll {
-                                    if st.engine.reroll_personal(true).ok().flatten().is_some() {
-                                        reset_rotate_timer(hwnd, st.rotate_ms);
-                                    }
-                                } else if ev.id == st.id_sync {
-                                    let cfg = st.engine.cfg.clone();
-                                    thread::spawn(move || {
-                                        let _ = imaging::sync_16x9(&cfg, false);
-                                    });
-                                } else if ev.id == st.id_quit {
-                                    should_quit = true;
+                }
+                return LRESULT(0);
+            }
+            WM_TRAY_ICON => {
+                let event = (lparam.0 & 0xFFFF) as u32;
+                if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
+                    let locked = STATE.with(|cell| {
+                        cell.borrow()
+                            .as_ref()
+                            .map(|st| st.engine.is_locked())
+                            .unwrap_or(false)
+                    });
+                    unsafe {
+                        show_context_menu(hwnd, locked);
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_COMMAND => {
+                let cmd = wparam.0 & 0xFFFF;
+                let mut should_quit = false;
+                STATE.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        match cmd {
+                            CMD_TOGGLE => {
+                                let _ = st.engine.toggle_lock();
+                            }
+                            CMD_REROLL => {
+                                if st.engine.reroll_personal(true).ok().flatten().is_some() {
+                                    reset_rotate_timer(hwnd, st.rotate_ms);
                                 }
                             }
-                        });
-                        if should_quit {
-                            unsafe { PostQuitMessage(0) };
-                            break;
+                            CMD_SYNC => {
+                                let cfg = st.engine.cfg.clone();
+                                thread::spawn(move || {
+                                    let _ = imaging::sync_16x9(&cfg, false);
+                                });
+                            }
+                            CMD_QUIT => {
+                                should_quit = true;
+                            }
+                            _ => {}
                         }
                     }
+                });
+                if should_quit {
+                    unsafe { PostQuitMessage(0) };
                 }
                 return LRESULT(0);
             }
@@ -288,7 +401,8 @@ mod win_daemon {
                 return LRESULT(1);
             }
             WM_WTSSESSION_CHANGE => {
-                if wparam.0 as u32 == WTS_SESSION_LOCK {
+                let ev = wparam.0 as u32;
+                if ev == WTS_SESSION_LOCK {
                     STATE.with(|cell| {
                         if let Some(st) = cell.borrow().as_ref()
                             && st.engine.cfg.revert_on_lock_or_sleep
@@ -296,15 +410,36 @@ mod win_daemon {
                             let _ = st.engine.force_work();
                         }
                     });
+                } else if ev == WTS_SESSION_UNLOCK {
+                    unsafe {
+                        SetTimer(hwnd, TIMER_NET_DEBOUNCE, 1500, None);
+                    }
                 }
                 return LRESULT(0);
             }
-            _ => {}
+            _ => {
+                let is_taskbar_restart = STATE.with(|cell| {
+                    cell.borrow().as_ref().and_then(|st| {
+                        if st.taskbar_created_msg != 0 && msg == st.taskbar_created_msg {
+                            Some(st.tray_icon)
+                        } else {
+                            None
+                        }
+                    })
+                });
+                if let Some(icon) = is_taskbar_restart {
+                    unsafe { add_tray_icon(hwnd, icon) };
+                    return LRESULT(0);
+                }
+            }
         }
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
     pub fn run(mut engine: Engine) -> Result<(), String> {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
         let _ = engine.force_work();
         let _ = engine.apply_for_network();
         spawn_folder_watcher(engine.cfg.clone());
@@ -340,27 +475,8 @@ mod win_daemon {
         }
         .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
 
-        let item_toggle = MenuItem::new("Toggle work lock", true, None);
-        let item_reroll = MenuItem::new("Next wallpaper", true, None);
-        let item_sync = MenuItem::new("Sync collection", true, None);
-        let item_quit = MenuItem::new("Quit", true, None);
-
-        let menu = Menu::new();
-        let _ = menu.append(&item_toggle);
-        let _ = menu.append(&item_reroll);
-        let _ = menu.append(&item_sync);
-        let _ = menu.append(&PredefinedMenuItem::separator());
-        let _ = menu.append(&item_quit);
-
-        let tray = build_tray_icon().and_then(|icon| {
-            TrayIconBuilder::new()
-                .with_menu(Box::new(menu))
-                .with_tooltip("roamwall")
-                .with_icon(icon)
-                .build()
-                .ok()
-        });
-
+        let tray_icon = create_tray_hicon();
+        let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
         let hotkeys_enabled = engine.cfg.hotkeys_enabled;
         let rotate_ms = (engine.cfg.rotate_minutes.max(1) as u32).saturating_mul(60_000);
 
@@ -368,16 +484,14 @@ mod win_daemon {
             *cell.borrow_mut() = Some(DaemonState {
                 engine,
                 rotate_ms,
-                id_toggle: item_toggle.id().clone(),
-                id_reroll: item_reroll.id().clone(),
-                id_sync: item_sync.id().clone(),
-                id_quit: item_quit.id().clone(),
-                _tray: tray,
+                tray_icon,
+                taskbar_created_msg,
             });
         });
 
         let mut net_handle = HANDLE::default();
         unsafe {
+            add_tray_icon(hwnd, tray_icon);
             let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
             if hotkeys_enabled {
                 let mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
@@ -392,7 +506,6 @@ mod win_daemon {
                 &mut net_handle,
             );
             SetTimer(hwnd, TIMER_ROTATE, rotate_ms, None);
-            SetTimer(hwnd, TIMER_TRAY_POLL, 200, None);
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, HWND(ptr::null_mut()), 0, 0).as_bool() {
@@ -404,13 +517,16 @@ mod win_daemon {
                 let _ = CancelMibChangeNotify2(net_handle);
             }
             let _ = KillTimer(hwnd, TIMER_ROTATE);
-            let _ = KillTimer(hwnd, TIMER_TRAY_POLL);
             let _ = KillTimer(hwnd, TIMER_NET_DEBOUNCE);
             if hotkeys_enabled {
                 let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE);
                 let _ = UnregisterHotKey(hwnd, HOTKEY_REROLL);
             }
             let _ = WTSUnRegisterSessionNotification(hwnd);
+            remove_tray_icon(hwnd);
+            if let Some(icon) = tray_icon {
+                let _ = DestroyIcon(icon);
+            }
             let _ = DestroyWindow(hwnd);
         }
 
