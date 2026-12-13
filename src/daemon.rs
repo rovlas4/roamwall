@@ -270,7 +270,9 @@ mod win_daemon {
             WM_HOTKEY => {
                 let id = wparam.0 as i32;
                 STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
+                    if let Ok(mut guard) = cell.try_borrow_mut()
+                        && let Some(st) = guard.as_mut()
+                    {
                         if id == HOTKEY_TOGGLE {
                             let _ = st.engine.toggle_lock();
                         } else if id == HOTKEY_REROLL
@@ -294,19 +296,32 @@ mod win_daemon {
                     unsafe {
                         let _ = KillTimer(hwnd, TIMER_NET_DEBOUNCE);
                     }
-                    STATE.with(|cell| {
-                        if let Some(st) = cell.borrow_mut().as_mut() {
-                            let before = st.engine.current_wallpaper().ok();
-                            let _ = st.engine.apply_for_network();
-                            let after = st.engine.current_wallpaper().ok();
-                            if before != after {
-                                reset_rotate_timer(hwnd, st.rotate_ms);
+                    let mut busy = false;
+                    STATE.with(|cell| match cell.try_borrow_mut() {
+                        Ok(mut guard) => {
+                            if let Some(st) = guard.as_mut() {
+                                let before = st.engine.current_wallpaper().ok();
+                                let _ = st.engine.apply_for_network();
+                                let after = st.engine.current_wallpaper().ok();
+                                if before != after {
+                                    reset_rotate_timer(hwnd, st.rotate_ms);
+                                }
                             }
                         }
+                        Err(_) => {
+                            busy = true;
+                        }
                     });
+                    if busy {
+                        unsafe {
+                            SetTimer(hwnd, TIMER_NET_DEBOUNCE, 500, None);
+                        }
+                    }
                 } else if timer_id == TIMER_ROTATE {
                     STATE.with(|cell| {
-                        if let Some(st) = cell.borrow_mut().as_mut() {
+                        if let Ok(mut guard) = cell.try_borrow_mut()
+                            && let Some(st) = guard.as_mut()
+                        {
                             let _ = st.engine.reroll_personal(true);
                         }
                     });
@@ -317,9 +332,9 @@ mod win_daemon {
                 let event = (lparam.0 & 0xFFFF) as u32;
                 if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
                     let locked = STATE.with(|cell| {
-                        cell.borrow()
-                            .as_ref()
-                            .map(|st| st.engine.is_locked())
+                        cell.try_borrow()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|st| st.engine.is_locked()))
                             .unwrap_or(false)
                     });
                     unsafe {
@@ -332,7 +347,9 @@ mod win_daemon {
                 let cmd = wparam.0 & 0xFFFF;
                 let mut should_quit = false;
                 STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
+                    if let Ok(mut guard) = cell.try_borrow_mut()
+                        && let Some(st) = guard.as_mut()
+                    {
                         match cmd {
                             CMD_TOGGLE => {
                                 let _ = st.engine.toggle_lock();
@@ -362,7 +379,8 @@ mod win_daemon {
             }
             WM_QUERYENDSESSION => {
                 STATE.with(|cell| {
-                    if let Some(st) = cell.borrow().as_ref()
+                    if let Ok(guard) = cell.try_borrow()
+                        && let Some(st) = guard.as_ref()
                         && st.engine.cfg.revert_on_lock_or_sleep
                     {
                         let _ = st.engine.force_work();
@@ -373,7 +391,8 @@ mod win_daemon {
             WM_ENDSESSION => {
                 if wparam.0 != 0 {
                     STATE.with(|cell| {
-                        if let Some(st) = cell.borrow().as_ref()
+                        if let Ok(guard) = cell.try_borrow()
+                            && let Some(st) = guard.as_ref()
                             && st.engine.cfg.revert_on_lock_or_sleep
                         {
                             let _ = st.engine.force_work();
@@ -384,27 +403,29 @@ mod win_daemon {
             }
             WM_POWERBROADCAST => {
                 let ev = wparam.0 as u32;
-                STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut()
-                        && st.engine.cfg.revert_on_lock_or_sleep
-                    {
-                        if ev == PBT_APMSUSPEND {
+                if ev == PBT_APMSUSPEND || ev == PBT_APMRESUMEAUTOMATIC {
+                    STATE.with(|cell| {
+                        if let Ok(guard) = cell.try_borrow()
+                            && let Some(st) = guard.as_ref()
+                            && st.engine.cfg.revert_on_lock_or_sleep
+                        {
                             let _ = st.engine.force_work();
-                        } else if ev == PBT_APMRESUMEAUTOMATIC {
-                            let _ = st.engine.force_work();
-                            unsafe {
-                                SetTimer(hwnd, TIMER_NET_DEBOUNCE, 2500, None);
-                            }
+                        }
+                    });
+                    if ev == PBT_APMRESUMEAUTOMATIC {
+                        unsafe {
+                            SetTimer(hwnd, TIMER_NET_DEBOUNCE, 2500, None);
                         }
                     }
-                });
+                }
                 return LRESULT(1);
             }
             WM_WTSSESSION_CHANGE => {
                 let ev = wparam.0 as u32;
                 if ev == WTS_SESSION_LOCK {
                     STATE.with(|cell| {
-                        if let Some(st) = cell.borrow().as_ref()
+                        if let Ok(guard) = cell.try_borrow()
+                            && let Some(st) = guard.as_ref()
                             && st.engine.cfg.revert_on_lock_or_sleep
                         {
                             let _ = st.engine.force_work();
@@ -419,12 +440,14 @@ mod win_daemon {
             }
             _ => {
                 let is_taskbar_restart = STATE.with(|cell| {
-                    cell.borrow().as_ref().and_then(|st| {
-                        if st.taskbar_created_msg != 0 && msg == st.taskbar_created_msg {
-                            Some(st.tray_icon)
-                        } else {
-                            None
-                        }
+                    cell.try_borrow().ok().and_then(|guard| {
+                        guard.as_ref().and_then(|st| {
+                            if st.taskbar_created_msg != 0 && msg == st.taskbar_created_msg {
+                                Some(st.tray_icon)
+                            } else {
+                                None
+                            }
+                        })
                     })
                 });
                 if let Some(icon) = is_taskbar_restart {
