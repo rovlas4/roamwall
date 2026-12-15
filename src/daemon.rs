@@ -144,6 +144,7 @@ mod win_daemon {
     ) {
         if !caller_context.is_null() {
             let hwnd = HWND(caller_context as *mut c_void);
+            // SAFETY: `caller_context` is the daemon `HWND` and `CancelMibChangeNotify2` runs before `DestroyWindow`.
             unsafe {
                 let _ = PostMessageW(hwnd, WM_NET_CHANGE, WPARAM(0), LPARAM(0));
             }
@@ -173,6 +174,7 @@ mod win_daemon {
             }
         }
         let and_mask = [0u8; (W / 8) * H];
+        // SAFETY: `and_mask` (1bpp) and `xor_bits` (32bpp) match the 16x16 icon dimensions.
         unsafe {
             CreateIcon(
                 None,
@@ -206,21 +208,31 @@ mod win_daemon {
         nid
     }
 
+    /// # Safety
+    /// `hwnd` must be a valid daemon window handle owned by the current thread.
     unsafe fn add_tray_icon(hwnd: HWND, hicon: Option<HICON>) {
         let nid = build_notify_data(hwnd, hicon);
+        // SAFETY: `nid` is fully initialized with valid `cbSize` and `hWnd`.
         unsafe {
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
         }
     }
 
+    /// # Safety
+    /// `hwnd` must be a valid daemon window handle previously passed to `add_tray_icon`.
     unsafe fn remove_tray_icon(hwnd: HWND) {
         let nid = build_notify_data(hwnd, None);
+        // SAFETY: `nid` identifies the registered tray icon for `hwnd`.
         unsafe {
             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
         }
     }
 
+    /// # Safety
+    /// `hwnd` must be a valid daemon window handle on the calling UI thread, and
+    /// `STATE` must not be borrowed while `TrackPopupMenu` runs its modal loop.
     unsafe fn show_context_menu(hwnd: HWND, locked: bool) {
+        // SAFETY: `CreatePopupMenu` returns a fresh menu handle destroyed before returning.
         let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
             return;
         };
@@ -229,6 +241,7 @@ mod win_daemon {
         } else {
             w!("Lock work mode")
         };
+        // SAFETY: `hmenu` and `hwnd` are valid; `PostMessageW(WM_NULL)` follows KB135788.
         unsafe {
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE, toggle_label);
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_REROLL, w!("Next wallpaper"));
@@ -254,9 +267,114 @@ mod win_daemon {
     }
 
     fn reset_rotate_timer(hwnd: HWND, rotate_ms: u32) {
+        // SAFETY: `hwnd` is the daemon window on this thread.
         unsafe {
             let _ = KillTimer(hwnd, TIMER_ROTATE);
             SetTimer(hwnd, TIMER_ROTATE, rotate_ms.max(60_000), None);
+        }
+    }
+
+    fn schedule_net_debounce(hwnd: HWND, delay_ms: u32) {
+        // SAFETY: `hwnd` is the daemon window on this thread.
+        unsafe {
+            SetTimer(hwnd, TIMER_NET_DEBOUNCE, delay_ms, None);
+        }
+    }
+
+    fn force_work_if_configured() {
+        STATE.with(|cell| {
+            if let Ok(guard) = cell.try_borrow()
+                && let Some(st) = guard.as_ref()
+                && st.engine.cfg.revert_on_lock_or_sleep
+            {
+                let _ = st.engine.force_work();
+            }
+        });
+    }
+
+    fn handle_hotkey(hwnd: HWND, id: i32) {
+        STATE.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut()
+                && let Some(st) = guard.as_mut()
+            {
+                if id == HOTKEY_TOGGLE {
+                    let _ = st.engine.toggle_lock();
+                } else if id == HOTKEY_REROLL
+                    && st.engine.reroll_personal(true).ok().flatten().is_some()
+                {
+                    reset_rotate_timer(hwnd, st.rotate_ms);
+                }
+            }
+        });
+    }
+
+    fn handle_timer(hwnd: HWND, timer_id: usize) {
+        if timer_id == TIMER_NET_DEBOUNCE {
+            // SAFETY: `hwnd` is the daemon window on this thread.
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_NET_DEBOUNCE);
+            }
+            let mut busy = false;
+            STATE.with(|cell| match cell.try_borrow_mut() {
+                Ok(mut guard) => {
+                    if let Some(st) = guard.as_mut() {
+                        let before = st.engine.current_wallpaper().ok();
+                        let _ = st.engine.apply_for_network();
+                        let after = st.engine.current_wallpaper().ok();
+                        if before != after {
+                            reset_rotate_timer(hwnd, st.rotate_ms);
+                        }
+                    }
+                }
+                Err(_) => {
+                    busy = true;
+                }
+            });
+            if busy {
+                schedule_net_debounce(hwnd, 500);
+            }
+        } else if timer_id == TIMER_ROTATE {
+            STATE.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(st) = guard.as_mut()
+                {
+                    let _ = st.engine.reroll_personal(true);
+                }
+            });
+        }
+    }
+
+    fn handle_command(hwnd: HWND, cmd: usize) {
+        let mut should_quit = false;
+        STATE.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut()
+                && let Some(st) = guard.as_mut()
+            {
+                match cmd {
+                    CMD_TOGGLE => {
+                        let _ = st.engine.toggle_lock();
+                    }
+                    CMD_REROLL => {
+                        if st.engine.reroll_personal(true).ok().flatten().is_some() {
+                            reset_rotate_timer(hwnd, st.rotate_ms);
+                        }
+                    }
+                    CMD_SYNC => {
+                        let cfg = st.engine.cfg.clone();
+                        thread::spawn(move || {
+                            let _ = imaging::sync_16x9(&cfg, false);
+                        });
+                    }
+                    CMD_QUIT => {
+                        should_quit = true;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        if should_quit {
+            // SAFETY: signals the current thread's `GetMessageW` loop to exit cleanly.
+            unsafe { PostQuitMessage(0) };
         }
     }
 
@@ -268,64 +386,15 @@ mod win_daemon {
     ) -> LRESULT {
         match msg {
             WM_HOTKEY => {
-                let id = wparam.0 as i32;
-                STATE.with(|cell| {
-                    if let Ok(mut guard) = cell.try_borrow_mut()
-                        && let Some(st) = guard.as_mut()
-                    {
-                        if id == HOTKEY_TOGGLE {
-                            let _ = st.engine.toggle_lock();
-                        } else if id == HOTKEY_REROLL
-                            && st.engine.reroll_personal(true).ok().flatten().is_some()
-                        {
-                            reset_rotate_timer(hwnd, st.rotate_ms);
-                        }
-                    }
-                });
+                handle_hotkey(hwnd, wparam.0 as i32);
                 return LRESULT(0);
             }
             WM_NET_CHANGE => {
-                unsafe {
-                    SetTimer(hwnd, TIMER_NET_DEBOUNCE, 1500, None);
-                }
+                schedule_net_debounce(hwnd, 1500);
                 return LRESULT(0);
             }
             WM_TIMER => {
-                let timer_id = wparam.0;
-                if timer_id == TIMER_NET_DEBOUNCE {
-                    unsafe {
-                        let _ = KillTimer(hwnd, TIMER_NET_DEBOUNCE);
-                    }
-                    let mut busy = false;
-                    STATE.with(|cell| match cell.try_borrow_mut() {
-                        Ok(mut guard) => {
-                            if let Some(st) = guard.as_mut() {
-                                let before = st.engine.current_wallpaper().ok();
-                                let _ = st.engine.apply_for_network();
-                                let after = st.engine.current_wallpaper().ok();
-                                if before != after {
-                                    reset_rotate_timer(hwnd, st.rotate_ms);
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            busy = true;
-                        }
-                    });
-                    if busy {
-                        unsafe {
-                            SetTimer(hwnd, TIMER_NET_DEBOUNCE, 500, None);
-                        }
-                    }
-                } else if timer_id == TIMER_ROTATE {
-                    STATE.with(|cell| {
-                        if let Ok(mut guard) = cell.try_borrow_mut()
-                            && let Some(st) = guard.as_mut()
-                        {
-                            let _ = st.engine.reroll_personal(true);
-                        }
-                    });
-                }
+                handle_timer(hwnd, wparam.0);
                 return LRESULT(0);
             }
             WM_TRAY_ICON => {
@@ -337,85 +406,31 @@ mod win_daemon {
                             .and_then(|g| g.as_ref().map(|st| st.engine.is_locked()))
                             .unwrap_or(false)
                     });
-                    unsafe {
-                        show_context_menu(hwnd, locked);
-                    }
+                    // SAFETY: `STATE` borrow was dropped above before opening the modal menu.
+                    unsafe { show_context_menu(hwnd, locked) };
                 }
                 return LRESULT(0);
             }
             WM_COMMAND => {
-                let cmd = wparam.0 & 0xFFFF;
-                let mut should_quit = false;
-                STATE.with(|cell| {
-                    if let Ok(mut guard) = cell.try_borrow_mut()
-                        && let Some(st) = guard.as_mut()
-                    {
-                        match cmd {
-                            CMD_TOGGLE => {
-                                let _ = st.engine.toggle_lock();
-                            }
-                            CMD_REROLL => {
-                                if st.engine.reroll_personal(true).ok().flatten().is_some() {
-                                    reset_rotate_timer(hwnd, st.rotate_ms);
-                                }
-                            }
-                            CMD_SYNC => {
-                                let cfg = st.engine.cfg.clone();
-                                thread::spawn(move || {
-                                    let _ = imaging::sync_16x9(&cfg, false);
-                                });
-                            }
-                            CMD_QUIT => {
-                                should_quit = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                });
-                if should_quit {
-                    unsafe { PostQuitMessage(0) };
-                }
+                handle_command(hwnd, wparam.0 & 0xFFFF);
                 return LRESULT(0);
             }
             WM_QUERYENDSESSION => {
-                STATE.with(|cell| {
-                    if let Ok(guard) = cell.try_borrow()
-                        && let Some(st) = guard.as_ref()
-                        && st.engine.cfg.revert_on_lock_or_sleep
-                    {
-                        let _ = st.engine.force_work();
-                    }
-                });
+                force_work_if_configured();
                 return LRESULT(1);
             }
             WM_ENDSESSION => {
                 if wparam.0 != 0 {
-                    STATE.with(|cell| {
-                        if let Ok(guard) = cell.try_borrow()
-                            && let Some(st) = guard.as_ref()
-                            && st.engine.cfg.revert_on_lock_or_sleep
-                        {
-                            let _ = st.engine.force_work();
-                        }
-                    });
+                    force_work_if_configured();
                 }
                 return LRESULT(0);
             }
             WM_POWERBROADCAST => {
                 let ev = wparam.0 as u32;
                 if ev == PBT_APMSUSPEND || ev == PBT_APMRESUMEAUTOMATIC {
-                    STATE.with(|cell| {
-                        if let Ok(guard) = cell.try_borrow()
-                            && let Some(st) = guard.as_ref()
-                            && st.engine.cfg.revert_on_lock_or_sleep
-                        {
-                            let _ = st.engine.force_work();
-                        }
-                    });
+                    force_work_if_configured();
                     if ev == PBT_APMRESUMEAUTOMATIC {
-                        unsafe {
-                            SetTimer(hwnd, TIMER_NET_DEBOUNCE, 2500, None);
-                        }
+                        schedule_net_debounce(hwnd, 2500);
                     }
                 }
                 return LRESULT(1);
@@ -423,18 +438,9 @@ mod win_daemon {
             WM_WTSSESSION_CHANGE => {
                 let ev = wparam.0 as u32;
                 if ev == WTS_SESSION_LOCK {
-                    STATE.with(|cell| {
-                        if let Ok(guard) = cell.try_borrow()
-                            && let Some(st) = guard.as_ref()
-                            && st.engine.cfg.revert_on_lock_or_sleep
-                        {
-                            let _ = st.engine.force_work();
-                        }
-                    });
+                    force_work_if_configured();
                 } else if ev == WTS_SESSION_UNLOCK {
-                    unsafe {
-                        SetTimer(hwnd, TIMER_NET_DEBOUNCE, 1500, None);
-                    }
+                    schedule_net_debounce(hwnd, 1500);
                 }
                 return LRESULT(0);
             }
@@ -451,15 +457,18 @@ mod win_daemon {
                     })
                 });
                 if let Some(icon) = is_taskbar_restart {
+                    // SAFETY: `hwnd` is valid and `TaskbarCreated` requires re-adding the tray icon.
                     unsafe { add_tray_icon(hwnd, icon) };
                     return LRESULT(0);
                 }
             }
         }
+        // SAFETY: forwards unhandled window messages to the default Win32 procedure.
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
     pub fn run(mut engine: Engine) -> Result<(), String> {
+        // SAFETY: called once before creating any windows on the UI thread.
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
@@ -467,6 +476,7 @@ mod win_daemon {
         let _ = engine.apply_for_network();
         spawn_folder_watcher(engine.cfg.clone());
 
+        // SAFETY: `PCWSTR::null()` queries the current executable module handle.
         let hinstance = unsafe { GetModuleHandleW(PCWSTR::null()) }
             .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
         let class_name = w!("RoamwallDaemonWindow");
@@ -476,10 +486,12 @@ mod win_daemon {
             lpszClassName: class_name,
             ..Default::default()
         };
+        // SAFETY: `wc` holds a static class name and valid `wnd_proc` callback.
         unsafe {
             RegisterClassW(&wc);
         }
 
+        // SAFETY: `class_name` was registered above with `hinstance`.
         let hwnd = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -499,6 +511,7 @@ mod win_daemon {
         .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
 
         let tray_icon = create_tray_hicon();
+        // SAFETY: static null-terminated UTF-16 message name.
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
         let hotkeys_enabled = engine.cfg.hotkeys_enabled;
         let rotate_ms = (engine.cfg.rotate_minutes.max(1) as u32).saturating_mul(60_000);
@@ -513,6 +526,7 @@ mod win_daemon {
         });
 
         let mut net_handle = HANDLE::default();
+        // SAFETY: `hwnd` is valid on this thread; `net_handle` is canceled before `DestroyWindow`.
         unsafe {
             add_tray_icon(hwnd, tray_icon);
             let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
