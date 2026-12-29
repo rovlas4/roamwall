@@ -110,7 +110,8 @@ See [config.example.toml](config.example.toml) for a ready-to-edit template. Unk
 | `cache_dir` | `""` | Output folder for processed 16:9 images and queue state. |
 | `upscaler_bin` | — | Optional path to `realesrgan-ncnn-vulkan` for images smaller than `min_width x min_height`. |
 | `rotate_minutes` | `15` | Automatic rotation interval while in Personal mode. |
-| `min_width` / `min_height` | `1920` / `1080` | Minimum output resolution; larger images preserve native pixels. |
+| `min_width` / `min_height` | `1920` / `1080` | Minimum output resolution; larger images up to max resolution preserve native pixels. |
+| `max_width` / `max_height` | `3840` / `2160` | Maximum output resolution cap so oversized canvases stay within OS wallpaper texture limits. |
 | `blur_radius` / `bg_brightness` | `18` / `0.85` | Gaussian blur radius and brightness multiplier for the 16:9 backdrop. |
 | `hide_taskbar_on_personal` | `true` | Auto-hide the Windows taskbar while in Personal mode. |
 | `revert_on_lock_or_sleep` | `true` | Immediately restore `work_wallpaper` on lock, sleep, or shutdown. |

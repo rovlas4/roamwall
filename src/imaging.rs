@@ -95,6 +95,8 @@ fn process_one(src: &Path, dst: &Path, cfg: &Config) -> Result<(), String> {
 
     let min_w = cfg.min_width.max(16);
     let min_h = cfg.min_height.max(9);
+    let max_w = cfg.max_width.max(min_w);
+    let max_h = cfg.max_height.max(min_h);
     let target_aspect = min_w as f64 / min_h as f64;
     let (w, h) = img.dimensions();
     let scale = (min_w as f64 / w as f64).min(min_h as f64 / h as f64);
@@ -120,7 +122,15 @@ fn process_one(src: &Path, dst: &Path, cfg: &Config) -> Result<(), String> {
                 h,
             )
         };
-        (img, cw, ch)
+        let down_scale = (max_w as f64 / cw as f64).min(max_h as f64 / ch as f64);
+        if down_scale < 1.0 {
+            let capped_w = ((cw as f64) * down_scale).round().max(1.0) as u32;
+            let capped_h = ((ch as f64) * down_scale).round().max(1.0) as u32;
+            let contained = img.resize(capped_w, capped_h, FilterType::Lanczos3);
+            (contained, capped_w, capped_h)
+        } else {
+            (img, cw, ch)
+        }
     };
 
     let (fw, fh) = fg.dimensions();
@@ -277,6 +287,40 @@ mod tests {
         // Second sync without --force should skip both unchanged images.
         let count2 = sync_16x9(&cfg, false).expect("second sync should succeed");
         assert_eq!(count2, 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn caps_oversized_canvas_to_max_resolution() {
+        let root = make_temp_dir("cap");
+        let src = root.join("src");
+        let cache = root.join("cache");
+        fs::create_dir_all(&src).unwrap();
+
+        // Portrait 300x500 -> uncapped 16:9 canvas would be 889x500, exceeding max 320x180.
+        let huge = RgbImage::from_pixel(300, 500, Rgb([90, 140, 210]));
+        huge.save(src.join("huge_portrait.png")).unwrap();
+
+        let cfg = Config {
+            personal_dir: src.to_string_lossy().into_owned(),
+            cache_dir: cache.to_string_lossy().into_owned(),
+            min_width: 160,
+            min_height: 90,
+            max_width: 320,
+            max_height: 180,
+            blur_radius: 4,
+            ..Config::default()
+        };
+
+        let count = sync_16x9(&cfg, false).expect("sync should succeed");
+        assert_eq!(count, 1);
+
+        let out = ImageReader::open(cache.join("huge_portrait.jpg"))
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(out.dimensions(), (320, 180));
 
         let _ = fs::remove_dir_all(&root);
     }
