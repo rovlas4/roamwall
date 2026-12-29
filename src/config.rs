@@ -16,6 +16,8 @@ pub struct Config {
     pub cooldown_minutes: u64,
     pub min_width: u32,
     pub min_height: u32,
+    pub max_width: u32,
+    pub max_height: u32,
     pub blur_radius: u32,
     pub bg_brightness: f32,
     pub hide_taskbar_on_personal: bool,
@@ -35,6 +37,8 @@ impl Default for Config {
             cooldown_minutes: 5,
             min_width: 1920,
             min_height: 1080,
+            max_width: 3840,
+            max_height: 2160,
             blur_radius: 18,
             bg_brightness: 0.85,
             hide_taskbar_on_personal: true,
@@ -67,6 +71,8 @@ mod tests {
         assert_eq!(cfg.gateway_macs, vec!["AA-BB-CC-DD-EE-FF"]);
         assert_eq!(cfg.rotate_minutes, 15);
         assert_eq!(cfg.min_width, 1920);
+        assert_eq!(cfg.max_width, 3840);
+        assert_eq!(cfg.max_height, 2160);
         assert!(cfg.hide_taskbar_on_personal);
         assert!(cfg.revert_on_lock_or_sleep);
         assert_eq!(cfg.upscaler_bin, None);
